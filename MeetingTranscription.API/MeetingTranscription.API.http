@@ -1,0 +1,11 @@
+@MeetingTranscription.API_HostAddress = http://localhost:5204
+
+GET {{MeetingTranscription.API_HostAddress}}/openapi/v1.json
+Accept: application/json
+
+###
+
+GET {{MeetingTranscription.API_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

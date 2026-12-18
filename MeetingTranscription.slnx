@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="MeetingTranscription.API/MeetingTranscription.API.csproj" />
+  <Project Path="MeetingTranscription.Domain/MeetingTranscription.Domain.csproj" />
+  <Project Path="MeetingTranscription.Front/MeetingTranscription.Front.csproj" />
+  <Project Path="MeetingTranscription.Infrastructure/MeetingTranscription.Infrastructure.csproj" />
+</Solution>

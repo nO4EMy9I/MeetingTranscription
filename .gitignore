@@ -1,0 +1,20 @@
+# Build outputs
+**/bin/
+**/obj/
+
+# Local runtime files
+*.log
+*.pid
+*.db
+*.db-shm
+*.db-wal
+
+# IDE and OS files
+.vs/
+.vscode/
+.idea/
+.DS_Store
+
+# User-specific settings
+*.user
+*.suo

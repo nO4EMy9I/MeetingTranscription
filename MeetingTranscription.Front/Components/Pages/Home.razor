@@ -1,0 +1,227 @@
+﻿@page "/"
+@rendermode InteractiveServer
+@implements IDisposable
+@using MeetingTranscription.Domain.Model
+@inject HttpClient Http
+
+<PageTitle>Встречи</PageTitle>
+
+<h1>Реестр встреч</h1>
+
+@if (meetings is null)
+{
+    <p><em>Загрузка…</em></p>
+}
+else if (meetings.Count == 0)
+{
+    <p>Встреч пока нет. Создайте первую.</p>
+}
+else
+{
+    <table class="table">
+        <thead>
+        <tr>
+            <th>Название</th>
+            <th>Дата</th>
+            <th>Вид</th>
+            <th>Состояние</th>
+            <th>Записи</th>
+            <th>Реплики</th>
+            <th></th>
+        </tr>
+        </thead>
+        <tbody>
+        @foreach (var m in meetings)
+        {
+            <tr>
+                <td><a href="meetings/@m.Id">@m.Title</a></td>
+                <td>@m.MeetingDate.ToString("dd.MM.yyyy HH:mm")</td>
+                <td>@m.MeetingType</td>
+                <td>
+                    <span class="badge bg-secondary">@m.Status</span>
+                    @if (m.Status == "транскрибирована" && (m.Recordings?.Sum(r => r.UtteranceCount) ?? 0) == 0)
+                    {
+                        <span class="badge bg-warning text-dark" title="Встреча помечена транскрибированной, но реплики не импортированы">реплик нет</span>
+                    }
+                </td>
+                <td>@(m.Recordings?.Count ?? 0)</td>
+                <td>@(m.Recordings?.Sum(r => r.UtteranceCount) ?? 0)</td>
+                <td>
+                    <button class="btn btn-sm btn-outline-primary" @onclick="() => StartEdit(m)">Изменить</button>
+                    @if (confirmDeleteId == m.Id)
+                    {
+                        <button class="btn btn-sm btn-danger" @onclick="() => DeleteMeeting(m.Id)">Точно удалить?</button>
+                        <button class="btn btn-sm btn-outline-secondary" @onclick="() => confirmDeleteId = null">Отмена</button>
+                    }
+                    else
+                    {
+                        <button class="btn btn-sm btn-outline-danger" @onclick="() => confirmDeleteId = m.Id">Удалить</button>
+                    }
+                </td>
+            </tr>
+        }
+        </tbody>
+    </table>
+}
+
+<h3>@(editingId is null ? "Новая встреча" : "Редактирование встречи")</h3>
+
+<EditForm Model="form" OnValidSubmit="SaveMeeting">
+    <div class="mb-2">
+        <label class="form-label">Название</label>
+        <InputText class="form-control" @bind-Value="form.Title"/>
+        <ValidationMessage For="() => form.Title"/>
+    </div>
+    <div class="mb-2">
+        <label class="form-label">Дата</label>
+        <InputDate class="form-control" @bind-Value="form.MeetingDate"/>
+    </div>
+    <div class="mb-2">
+        <label class="form-label">Время</label>
+        <InputText class="form-control" @bind-Value="formTime" placeholder="10:00"/>
+    </div>
+    <div class="mb-2">
+        <label class="form-label">Вид встречи</label>
+        <InputSelect class="form-select" @bind-Value="form.MeetingType">
+            <option value="дейли">дейли</option>
+            <option value="встреча с заказчиком">встреча с заказчиком</option>
+        </InputSelect>
+    </div>
+    <div class="mb-2">
+        <label class="form-label">Ссылка на встречу (Телемост, необязательно)</label>
+        <InputText class="form-control" @bind-Value="form.SourceLink"/>
+    </div>
+    <button type="submit" class="btn btn-primary">@(editingId is null ? "Создать" : "Сохранить")</button>
+    @if (editingId is not null)
+    {
+        <button type="button" class="btn btn-outline-secondary" @onclick="CancelEdit">Отмена</button>
+    }
+</EditForm>
+
+@if (!string.IsNullOrEmpty(message))
+{
+    <div class="alert alert-warning mt-3">@message</div>
+}
+
+@code {
+    private List<Meeting>? meetings;
+    private readonly CancellationTokenSource refreshCancellation = new();
+    private Task? refreshTask;
+    // Редактируемая встреча: null — создаётся новая
+    private Guid? editingId;
+    // Встреча, ожидающая второго подтверждения удаления (защита от случайного клика)
+    private Guid? confirmDeleteId;
+    private Meeting form = new() { MeetingDate = DateTime.Now };
+    private string formTime = DateTime.Now.ToString("HH:mm");
+    private string message = string.Empty;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await Load();
+        // Автоимпорт на API выполняется в фоне, поэтому уже открытая страница
+        // должна периодически перечитывать реестр встреч.
+        refreshTask = RefreshLoopAsync(refreshCancellation.Token);
+    }
+
+    private async Task Load() =>
+        meetings = await Http.GetFromJsonAsync<List<Meeting>>("api/meetings");
+
+    private async Task RefreshLoopAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken))
+            {
+                try
+                {
+                    await InvokeAsync(async () =>
+                    {
+                        await Load();
+                        StateHasChanged();
+                    });
+                }
+                catch (HttpRequestException)
+                {
+                    // API может кратковременно перезапускаться. Следующий тик
+                    // повторит запрос без разрыва интерактивной страницы.
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Компонент уничтожен.
+        }
+    }
+
+    public void Dispose()
+    {
+        refreshCancellation.Cancel();
+        refreshCancellation.Dispose();
+    }
+
+    private void StartEdit(Meeting m)
+    {
+        // Клонируем только скалярные поля: записи и участники встречи
+        // редактируются на странице встречи, а не здесь
+        editingId = m.Id;
+        form = new Meeting
+        {
+            Id = m.Id,
+            Title = m.Title,
+            MeetingDate = m.MeetingDate,
+            MeetingType = m.MeetingType,
+            SourceLink = m.SourceLink,
+        };
+        formTime = m.MeetingDate.ToString("HH:mm");
+        message = string.Empty;
+    }
+
+    private void CancelEdit()
+    {
+        editingId = null;
+        form = new() { MeetingDate = DateTime.Now };
+        formTime = DateTime.Now.ToString("HH:mm");
+        message = string.Empty;
+    }
+
+    private async Task SaveMeeting()
+    {
+        if (!TimeSpan.TryParse(formTime, out var time))
+        {
+            message = "Время в формате ЧЧ:ММ, например 10:00.";
+            return;
+        }
+        form.MeetingDate = form.MeetingDate.Date + time;
+
+        HttpResponseMessage response;
+        if (editingId is null)
+        {
+            response = await Http.PostAsJsonAsync("api/meetings", form);
+        }
+        else
+        {
+            response = await Http.PutAsJsonAsync($"api/meetings/{editingId}", form);
+        }
+
+        if (!response.IsSuccessStatusCode)
+        {
+            message = response.StatusCode == System.Net.HttpStatusCode.BadRequest
+                ? "Не удалось сохранить встречу: проверьте название."
+                : "Не удалось сохранить встречу.";
+            return;
+        }
+
+        CancelEdit();
+        await Load();
+    }
+
+    private async Task DeleteMeeting(Guid id)
+    {
+        confirmDeleteId = null;
+        var response = await Http.DeleteAsync($"api/meetings/{id}");
+        response.EnsureSuccessStatusCode();
+        if (editingId == id) CancelEdit();
+        await Load();
+    }
+}

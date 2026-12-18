@@ -1,0 +1,657 @@
+@page "/meetings/{Id:guid}"
+@rendermode InteractiveServer
+@using MeetingTranscription.Domain.Model
+@inject HttpClient Http
+
+<PageTitle>Встреча</PageTitle>
+
+@if (meeting is null)
+{
+    <p><em>Загрузка…</em></p>
+}
+else
+{
+    <h1>@meeting.Title</h1>
+    <p>
+        @meeting.MeetingDate.ToString("dd.MM.yyyy HH:mm") · @meeting.MeetingType ·
+        <span class="badge bg-secondary">@meeting.Status</span>
+        @if (!string.IsNullOrEmpty(meeting.SourceLink))
+        {
+            <a href="@meeting.SourceLink" target="_blank">ссылка на встречу</a>
+        }
+    </p>
+
+    @if (!string.IsNullOrEmpty(message))
+    {
+        <div class="alert alert-warning">@message</div>
+    }
+
+    <h3>Участники</h3>
+    @if (participants is null || participants.Count == 0)
+    {
+        <p>Участников нет.</p>
+    }
+    else
+    {
+        <table class="table table-sm">
+            <thead>
+            <tr><th>Имя</th><th>Источник имени</th><th></th></tr>
+            </thead>
+            <tbody>
+            @foreach (var p in participants)
+            {
+                <tr>
+                    <td>@p.DisplayName</td>
+                    <td>@p.NameSource</td>
+                    <td>
+                        <button class="btn btn-sm btn-outline-primary" @onclick="() => StartEditParticipant(p)">Изменить</button>
+                        <button class="btn btn-sm btn-outline-danger" @onclick="() => DeleteParticipant(p.Id)">Удалить</button>
+                    </td>
+                </tr>
+            }
+            </tbody>
+        </table>
+    }
+
+    <h4>@(editingParticipantId is null ? "Добавить участника" : "Редактирование участника")</h4>
+    <EditForm Model="participantForm" OnValidSubmit="SaveParticipant">
+        <div class="mb-2">
+            <label class="form-label">Имя участника</label>
+            <InputText class="form-control" @bind-Value="participantForm.DisplayName"/>
+        </div>
+        <div class="mb-2">
+            <label class="form-label">Источник имени</label>
+            <InputSelect class="form-select" @bind-Value="participantForm.NameSource">
+                <option value="платформа">платформа</option>
+                <option value="вручную">вручную</option>
+            </InputSelect>
+        </div>
+        <button type="submit" class="btn btn-primary">@(editingParticipantId is null ? "Добавить" : "Сохранить")</button>
+        @if (editingParticipantId is not null)
+        {
+            <button type="button" class="btn btn-outline-secondary" @onclick="CancelEditParticipant">Отмена</button>
+        }
+    </EditForm>
+
+    <h3>Записи</h3>
+    @if (recordings is null || recordings.Count == 0)
+    {
+        <p>Записей нет.</p>
+    }
+    else
+    {
+        <table class="table">
+            <thead>
+            <tr><th>Файл</th><th>Длительность</th><th>Реплики</th><th>Источник</th><th></th></tr>
+            </thead>
+            <tbody>
+            @foreach (var r in recordings)
+            {
+                <tr class="@(selectedRecording?.Id == r.Id ? "table-primary" : "")">
+                    <td>@r.FilePath</td>
+                    <td>@r.DurationSeconds.ToString("0.0") с</td>
+                    <td>@r.UtteranceCount</td>
+                    <td>@r.Source</td>
+                    <td>
+                        <button class="btn btn-sm btn-outline-primary" @onclick="() => SelectRecording(r)">Реплики</button>
+                        <button class="btn btn-sm btn-outline-secondary" @onclick="() => StartEditRecording(r)">Изменить</button>
+                        <button class="btn btn-sm btn-outline-danger" @onclick="() => DeleteRecording(r.Id)">Удалить</button>
+                    </td>
+                </tr>
+            }
+            </tbody>
+        </table>
+    }
+
+    <h4>@(editingRecordingId is null ? "Добавить запись" : "Редактирование записи")</h4>
+    <EditForm Model="recordingForm" OnValidSubmit="SaveRecording">
+        <div class="mb-2">
+            <label class="form-label">Путь к файлу записи</label>
+            <InputText class="form-control" @bind-Value="recordingForm.FilePath"/>
+        </div>
+        <div class="mb-2">
+            <label class="form-label">Длительность, секунд</label>
+            <InputNumber class="form-control" @bind-Value="recordingForm.DurationSeconds"/>
+        </div>
+        <div class="mb-2">
+            <label class="form-label">Источник</label>
+            <InputSelect class="form-select" @bind-Value="recordingForm.Source">
+                <option value="ручная загрузка">ручная загрузка</option>
+                <option value="бот">бот</option>
+            </InputSelect>
+        </div>
+        <button type="submit" class="btn btn-primary">@(editingRecordingId is null ? "Добавить" : "Сохранить")</button>
+        @if (editingRecordingId is not null)
+        {
+            <button type="button" class="btn btn-outline-secondary" @onclick="CancelEditRecording">Отмена</button>
+        }
+    </EditForm>
+
+    @if (selectedRecording is not null)
+    {
+        <h3>Реплики записи</h3>
+        @if (utterances is null || utterances.Count == 0)
+        {
+            @if (importStatus is null)
+            {
+                <p><em>Уточняем причину…</em></p>
+            }
+            else if (!importStatus.TranscriptFound)
+            {
+                <div class="alert alert-warning">
+                    Реплики не импортированы: в папке записи нет <code>transcript.md</code>.
+                    Дождитесь сборки реплик конвейером или импортируйте файл на странице
+                    <a href="import">«Импорт»</a>.
+                </div>
+            }
+            else
+            {
+                <div class="alert alert-warning">
+                    Реплики не импортированы: <code>transcript.md</code> найден, но таблица не разобрана —
+                    проверьте формат. Ручной импорт: страница <a href="import">«Импорт»</a>.
+                </div>
+            }
+        }
+        else
+        {
+            <table class="table table-sm">
+                <thead>
+                <tr><th>Время</th><th>Говорящие</th><th>Реплика</th><th></th></tr>
+                </thead>
+                <tbody>
+                @foreach (var u in utterances)
+                {
+                    <tr>
+                        <td>@FormatTime(u.StartTime)–@FormatTime(u.EndTime)</td>
+                        <td>@SpeakersOf(u)</td>
+                        <td>@u.Text</td>
+                        <td>
+                            @if (u.Verified)
+                            {
+                                <span class="badge bg-success">проверено</span>
+                            }
+                            else
+                            {
+                                <button class="btn btn-sm btn-outline-success" @onclick="() => Verify(u)">Проверено</button>
+                            }
+                            <button class="btn btn-sm btn-outline-primary" @onclick="() => StartEditUtterance(u)">Изменить</button>
+                            <button class="btn btn-sm btn-outline-danger" @onclick="() => DeleteUtterance(u.Id)">Удалить</button>
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+
+        @if (editingUtterance is not null)
+        {
+            <div class="card card-body mb-3">
+                <h5>Правка реплики @FormatTime(editingUtterance.StartTime)–@FormatTime(editingUtterance.EndTime)</h5>
+                <div class="mb-2">
+                    <label class="form-label">Текст реплики</label>
+                    <textarea class="form-control" rows="3" @bind="editingText"></textarea>
+                </div>
+                <div class="mb-2">
+                    <label class="form-label">Говорящие</label>
+                    @foreach (var s in speakers ?? new List<Speaker>())
+                    {
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" id="spk-@s.Id"
+                                   checked="@editingSpeakerIds.Contains(s.Id)"
+                                   @onchange="() => ToggleSpeaker(s.Id)"/>
+                            <label class="form-check-label" for="spk-@s.Id">@s.Label</label>
+                        </div>
+                    }
+                </div>
+                <div>
+                    <button class="btn btn-primary" @onclick="SaveUtterance">Сохранить</button>
+                    <button class="btn btn-outline-secondary" @onclick="CancelEditUtterance">Отмена</button>
+                </div>
+            </div>
+        }
+
+        <h4>Говорящие записи</h4>
+        @if (speakers is null || speakers.Count == 0)
+        {
+            <p>Говорящих нет.</p>
+        }
+        else
+        {
+            <table class="table table-sm">
+                <thead>
+                <tr><th>Метка</th><th>Способ определения</th><th>Участник</th><th></th></tr>
+                </thead>
+                <tbody>
+                @foreach (var s in speakers)
+                {
+                    <tr>
+                        <td>@s.Label</td>
+                        <td>@s.Kind</td>
+                        <td>@(s.Participant?.DisplayName ?? "—")</td>
+                        <td>
+                            <button class="btn btn-sm btn-outline-primary" @onclick="() => StartEditSpeaker(s)">Изменить</button>
+                            <button class="btn btn-sm btn-outline-danger" @onclick="() => DeleteSpeaker(s.Id)">Удалить</button>
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        }
+
+        <h5>@(editingSpeakerId is null ? "Добавить говорящего" : "Редактирование говорящего")</h5>
+        <EditForm Model="speakerForm" OnValidSubmit="SaveSpeaker">
+            <div class="mb-2">
+                <label class="form-label">Метка</label>
+                <InputText class="form-control" @bind-Value="speakerForm.Label"/>
+            </div>
+            <div class="mb-2">
+                <label class="form-label">Способ определения</label>
+                <InputSelect class="form-select" @bind-Value="speakerForm.Kind">
+                    <option value="платформа">платформа</option>
+                    <option value="голос">голос</option>
+                    <option value="вручную">вручную</option>
+                </InputSelect>
+            </div>
+            <div class="mb-2">
+                <label class="form-label">Участник (если метка сопоставлена с человеком)</label>
+                <InputSelect class="form-select" @bind-Value="speakerForm.ParticipantId">
+                    <option value="">— не сопоставлен —</option>
+                    @foreach (var p in participants ?? new List<Participant>())
+                    {
+                        <option value="@p.Id">@p.DisplayName</option>
+                    }
+                </InputSelect>
+            </div>
+            <button type="submit" class="btn btn-primary">@(editingSpeakerId is null ? "Добавить" : "Сохранить")</button>
+            @if (editingSpeakerId is not null)
+            {
+                <button type="button" class="btn btn-outline-secondary" @onclick="CancelEditSpeaker">Отмена</button>
+            }
+        </EditForm>
+
+        <h4>Слова и интервалы голосов</h4>
+        <p>
+            <button class="btn btn-sm btn-outline-primary" @onclick="ShowWords">Слова</button>
+            <button class="btn btn-sm btn-outline-primary" @onclick="ShowIntervals">Интервалы голосов</button>
+            <button class="btn btn-sm btn-outline-secondary" @onclick="HideViewer">Скрыть</button>
+        </p>
+        @if (viewerMode == "words")
+        {
+            @if (words is null)
+            {
+                <p><em>Загрузка…</em></p>
+            }
+            else
+            {
+                <div style="max-height: 300px; overflow-y: auto;">
+                    <table class="table table-sm">
+                        <thead><tr><th>Слово</th><th>Начало</th><th>Конец</th></tr></thead>
+                        <tbody>
+                        @foreach (var w in words)
+                        {
+                            <tr><td>@w.Text</td><td>@FormatTime(w.StartTime)</td><td>@FormatTime(w.EndTime)</td></tr>
+                        }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        }
+        else if (viewerMode == "intervals")
+        {
+            @if (intervals is null)
+            {
+                <p><em>Загрузка…</em></p>
+            }
+            else
+            {
+                <div style="max-height: 300px; overflow-y: auto;">
+                    <table class="table table-sm">
+                        <thead><tr><th>Метка голоса</th><th>Начало</th><th>Конец</th></tr></thead>
+                        <tbody>
+                        @foreach (var v in intervals)
+                        {
+                            <tr><td>@v.SpeakerLabel</td><td>@FormatTime(v.StartTime)</td><td>@FormatTime(v.EndTime)</td></tr>
+                        }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        }
+    }
+}
+
+@code {
+    [Parameter] public Guid Id { get; set; }
+
+    private Meeting? meeting;
+    private List<Recording>? recordings;
+    private List<Participant>? participants;
+    private Recording? selectedRecording;
+    private List<Utterance>? utterances;
+    private List<Speaker>? speakers;
+    private ImportStatus? importStatus;
+    private string message = string.Empty;
+
+    // формы добавления/редактирования
+    private Participant participantForm = new();
+    private Guid? editingParticipantId;
+    private Recording recordingForm = new();
+    private Guid? editingRecordingId;
+    private Speaker speakerForm = new();
+    private Guid? editingSpeakerId;
+
+    // правка реплики
+    private Utterance? editingUtterance;
+    private string editingText = string.Empty;
+    private HashSet<Guid> editingSpeakerIds = new();
+
+    // просмотр слов и интервалов
+    private string viewerMode = string.Empty; // "" | "words" | "intervals"
+    private List<Word>? words;
+    private List<VoiceInterval>? intervals;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await Load();
+        recordingForm = new() { MeetingId = Id };
+        participantForm = new() { MeetingId = Id };
+    }
+
+    private async Task Load()
+    {
+        meeting = await Http.GetFromJsonAsync<Meeting>($"api/meetings/{Id}");
+        await LoadRecordings();
+        participants = await Http.GetFromJsonAsync<List<Participant>>($"api/participants/meeting/{Id}");
+    }
+
+    private async Task LoadRecordings() =>
+        recordings = await Http.GetFromJsonAsync<List<Recording>>($"api/recordings/meeting/{Id}");
+
+    // ---- Участники ----
+
+    private void StartEditParticipant(Participant p)
+    {
+        editingParticipantId = p.Id;
+        participantForm = new Participant
+        {
+            Id = p.Id,
+            MeetingId = Id,
+            DisplayName = p.DisplayName,
+            NameSource = p.NameSource,
+        };
+        message = string.Empty;
+    }
+
+    private void CancelEditParticipant()
+    {
+        editingParticipantId = null;
+        participantForm = new() { MeetingId = Id };
+    }
+
+    private async Task SaveParticipant()
+    {
+        if (string.IsNullOrWhiteSpace(participantForm.DisplayName))
+        {
+            message = "Укажите имя участника.";
+            return;
+        }
+        participantForm.MeetingId = Id;
+        HttpResponseMessage response = editingParticipantId is null
+            ? await Http.PostAsJsonAsync("api/participants", participantForm)
+            : await Http.PutAsJsonAsync($"api/participants/{editingParticipantId}", participantForm);
+        if (!response.IsSuccessStatusCode)
+        {
+            message = "Не удалось сохранить участника.";
+            return;
+        }
+        CancelEditParticipant();
+        participants = await Http.GetFromJsonAsync<List<Participant>>($"api/participants/meeting/{Id}");
+    }
+
+    private async Task DeleteParticipant(Guid id)
+    {
+        var response = await Http.DeleteAsync($"api/participants/{id}");
+        response.EnsureSuccessStatusCode();
+        if (editingParticipantId == id) CancelEditParticipant();
+        participants = await Http.GetFromJsonAsync<List<Participant>>($"api/participants/meeting/{Id}");
+        // имена участников могут быть показаны у говорящих — перечитываем реплики
+        if (selectedRecording is not null) await LoadRecordingDetails(selectedRecording.Id);
+    }
+
+    // ---- Записи ----
+
+    private void StartEditRecording(Recording r)
+    {
+        editingRecordingId = r.Id;
+        recordingForm = new Recording
+        {
+            Id = r.Id,
+            MeetingId = r.MeetingId,
+            FilePath = r.FilePath,
+            DurationSeconds = r.DurationSeconds,
+            Source = r.Source,
+        };
+        message = string.Empty;
+    }
+
+    private void CancelEditRecording()
+    {
+        editingRecordingId = null;
+        recordingForm = new() { MeetingId = Id };
+    }
+
+    private async Task SaveRecording()
+    {
+        if (string.IsNullOrWhiteSpace(recordingForm.FilePath))
+        {
+            message = "Укажите путь к файлу записи.";
+            return;
+        }
+        recordingForm.MeetingId = Id;
+        HttpResponseMessage response = editingRecordingId is null
+            ? await Http.PostAsJsonAsync("api/recordings", recordingForm)
+            : await Http.PutAsJsonAsync($"api/recordings/{editingRecordingId}", recordingForm);
+        if (!response.IsSuccessStatusCode)
+        {
+            message = "Не удалось сохранить запись.";
+            return;
+        }
+        CancelEditRecording();
+        await LoadRecordings();
+        await Load(); // статус встречи мог продвинуться («записана»)
+    }
+
+    private async Task DeleteRecording(Guid id)
+    {
+        var response = await Http.DeleteAsync($"api/recordings/{id}");
+        response.EnsureSuccessStatusCode();
+        if (selectedRecording?.Id == id)
+        {
+            selectedRecording = null;
+            utterances = null;
+            speakers = null;
+            importStatus = null;
+            HideViewer();
+        }
+        if (editingRecordingId == id) CancelEditRecording();
+        await LoadRecordings();
+    }
+
+    private async Task SelectRecording(Recording r)
+    {
+        selectedRecording = r;
+        CancelEditUtterance();
+        await LoadRecordingDetails(r.Id);
+    }
+
+    private async Task LoadRecordingDetails(Guid recordingId)
+    {
+        utterances = await Http.GetFromJsonAsync<List<Utterance>>($"api/utterances/recording/{recordingId}");
+        speakers = await Http.GetFromJsonAsync<List<Speaker>>($"api/speakers/recording/{recordingId}");
+        importStatus = await Http.GetFromJsonAsync<ImportStatus>($"api/import/status/{recordingId}");
+    }
+
+    /// <summary>Состояние импорта записи — совпадает с ответом API api/import/status.</summary>
+    private sealed record ImportStatus(int Words, int Intervals, int Utterances, bool TranscriptFound, int TranscriptParsed);
+
+    // ---- Реплики ----
+
+    private async Task Verify(Utterance u)
+    {
+        u.Verified = true;
+        var response = await Http.PutAsJsonAsync($"api/utterances/{u.Id}", u);
+        if (!response.IsSuccessStatusCode)
+        {
+            message = "Не удалось отметить реплику проверенной.";
+            return;
+        }
+        if (selectedRecording is not null) await LoadRecordingDetails(selectedRecording.Id);
+        await Load(); // статус встречи мог продвинуться («проверена»)
+    }
+
+    private void StartEditUtterance(Utterance u)
+    {
+        editingUtterance = u;
+        editingText = u.Text;
+        editingSpeakerIds = u.Speakers?.Select(us => us.SpeakerId).ToHashSet() ?? new HashSet<Guid>();
+        message = string.Empty;
+    }
+
+    private void CancelEditUtterance()
+    {
+        editingUtterance = null;
+        editingText = string.Empty;
+        editingSpeakerIds = new HashSet<Guid>();
+    }
+
+    private void ToggleSpeaker(Guid speakerId)
+    {
+        if (!editingSpeakerIds.Remove(speakerId))
+            editingSpeakerIds.Add(speakerId);
+    }
+
+    private async Task SaveUtterance()
+    {
+        if (editingUtterance is null) return;
+        if (string.IsNullOrWhiteSpace(editingText))
+        {
+            message = "Текст реплики не может быть пустым.";
+            return;
+        }
+
+        // Полный объект реплики: PUT заменяет текст и состав говорящих
+        var updated = new Utterance
+        {
+            Id = editingUtterance.Id,
+            RecordingId = editingUtterance.RecordingId,
+            StartTime = editingUtterance.StartTime,
+            EndTime = editingUtterance.EndTime,
+            Text = editingText,
+            Verified = editingUtterance.Verified,
+            Speakers = editingSpeakerIds
+                .Select(id => new UtteranceSpeaker { UtteranceId = editingUtterance.Id, SpeakerId = id })
+                .ToList(),
+        };
+        var response = await Http.PutAsJsonAsync($"api/utterances/{updated.Id}", updated);
+        if (!response.IsSuccessStatusCode)
+        {
+            message = "Не удалось сохранить правку реплики.";
+            return;
+        }
+        CancelEditUtterance();
+        if (selectedRecording is not null) await LoadRecordingDetails(selectedRecording.Id);
+        await Load();
+    }
+
+    private async Task DeleteUtterance(Guid id)
+    {
+        var response = await Http.DeleteAsync($"api/utterances/{id}");
+        response.EnsureSuccessStatusCode();
+        if (editingUtterance?.Id == id) CancelEditUtterance();
+        if (selectedRecording is not null) await LoadRecordingDetails(selectedRecording.Id);
+    }
+
+    // ---- Говорящие ----
+
+    private void StartEditSpeaker(Speaker s)
+    {
+        editingSpeakerId = s.Id;
+        speakerForm = new Speaker
+        {
+            Id = s.Id,
+            RecordingId = s.RecordingId,
+            Label = s.Label,
+            Kind = s.Kind,
+            ParticipantId = s.ParticipantId,
+        };
+        message = string.Empty;
+    }
+
+    private void CancelEditSpeaker()
+    {
+        editingSpeakerId = null;
+        speakerForm = new();
+    }
+
+    private async Task SaveSpeaker()
+    {
+        if (selectedRecording is null) return;
+        if (string.IsNullOrWhiteSpace(speakerForm.Label))
+        {
+            message = "Укажите метку говорящего.";
+            return;
+        }
+        speakerForm.RecordingId = selectedRecording.Id;
+        HttpResponseMessage response = editingSpeakerId is null
+            ? await Http.PostAsJsonAsync("api/speakers", speakerForm)
+            : await Http.PutAsJsonAsync($"api/speakers/{editingSpeakerId}", speakerForm);
+        if (!response.IsSuccessStatusCode)
+        {
+            message = "Не удалось сохранить говорящего.";
+            return;
+        }
+        CancelEditSpeaker();
+        await LoadRecordingDetails(selectedRecording.Id);
+    }
+
+    private async Task DeleteSpeaker(Guid id)
+    {
+        var response = await Http.DeleteAsync($"api/speakers/{id}");
+        response.EnsureSuccessStatusCode();
+        if (editingSpeakerId == id) CancelEditSpeaker();
+        if (selectedRecording is not null) await LoadRecordingDetails(selectedRecording.Id);
+    }
+
+    // ---- Слова и интервалы ----
+
+    private async Task ShowWords()
+    {
+        if (selectedRecording is null) return;
+        viewerMode = "words";
+        words = null;
+        words = await Http.GetFromJsonAsync<List<Word>>($"api/words/recording/{selectedRecording.Id}");
+    }
+
+    private async Task ShowIntervals()
+    {
+        if (selectedRecording is null) return;
+        viewerMode = "intervals";
+        intervals = null;
+        intervals = await Http.GetFromJsonAsync<List<VoiceInterval>>($"api/VoiceIntervals/recording/{selectedRecording.Id}");
+    }
+
+    private void HideViewer()
+    {
+        viewerMode = string.Empty;
+        words = null;
+        intervals = null;
+    }
+
+    private static string SpeakersOf(Utterance u) =>
+        u.Speakers is { Count: > 0 }
+            ? string.Join(" / ", u.Speakers.Select(us => us.Speaker?.Label).Where(l => l is not null))
+            : "—";
+
+    private static string FormatTime(double seconds) =>
+        TimeSpan.FromSeconds(seconds).ToString(@"hh\:mm\:ss\.f");
+}

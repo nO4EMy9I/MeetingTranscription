@@ -1,0 +1,239 @@
+@page "/import"
+@rendermode InteractiveServer
+@using MeetingTranscription.Domain.Model
+@using System.Net.Http.Headers
+@using System.Text.Json
+@inject HttpClient Http
+@inject ILogger<Import> Log
+
+<PageTitle>Импорт транскрибации</PageTitle>
+
+<h1>Импорт результатов транскрибации</h1>
+
+<p>
+    Загрузка файлов конвейера транскрибации: <code>words.json</code> (слова с таймкодами),
+    <code>speakers.json</code> (интервалы голосов) и <code>transcript.md</code> (собранные реплики).
+    Порядок не важен: файлы можно выбрать до и после выбора записи, затем нажать
+    «Импортировать». Повторный импорт заменяет прежние данные записи.
+</p>
+
+@if (recordings is null)
+{
+    <p><em>Загрузка списка записей…</em></p>
+}
+else if (recordings.Count == 0)
+{
+    <p>Сначала создайте встречу и запись на главной странице.</p>
+}
+else
+{
+    <div class="mb-3">
+        <label class="form-label">Запись</label>
+        <InputSelect class="form-select" @bind-Value="selectedRecordingId">
+            <option value="">— выберите —</option>
+            @foreach (var r in recordings)
+            {
+                <option value="@r.Id">@FormatRecordingLabel(r)</option>
+            }
+        </InputSelect>
+    </div>
+
+    <div class="mb-3">
+        <label class="form-label">words.json (слова)</label>
+        <InputFile OnChange="LoadWords" class="form-control" accept=".json"/>
+        @if (wordsBytes is not null)
+        {
+            <div class="form-text">Файл выбран: @wordsName</div>
+        }
+    </div>
+
+    <div class="mb-3">
+        <label class="form-label">speakers.json (интервалы голосов, необязательно)</label>
+        <InputFile OnChange="LoadSpeakers" class="form-control" accept=".json"/>
+        @if (speakersBytes is not null)
+        {
+            <div class="form-text">Файл выбран: @speakersName</div>
+        }
+    </div>
+
+    <div class="mb-3">
+        <label class="form-label">transcript.md (собранные реплики, необязательно)</label>
+        <InputFile OnChange="LoadTranscript" class="form-control" accept=".md"/>
+        @if (transcriptText is not null)
+        {
+            <div class="form-text">Файл выбран: @transcriptName</div>
+        }
+    </div>
+
+    <button class="btn btn-primary" disabled="@(!CanImport || isImporting)" @onclick="RunImport">
+        @(isImporting ? "Импортируется…" : "Импортировать")
+    </button>
+
+    @if (!string.IsNullOrEmpty(message))
+    {
+        <div class="alert @(isError ? "alert-warning" : "alert-info") mt-3">@message</div>
+    }
+    @if (!isError && lastImportMeetingId is not null)
+    {
+        <p class="mt-2"><a href="meetings/@lastImportMeetingId">Открыть встречу</a></p>
+    }
+}
+
+@code {
+    private List<Recording>? recordings;
+    private Guid? selectedRecordingId;
+    private byte[]? wordsBytes;
+    private string? wordsName;
+    private byte[]? speakersBytes;
+    private string? speakersName;
+    private string? transcriptText;
+    private string? transcriptName;
+    private Guid? lastImportMeetingId;
+    private string message = string.Empty;
+    private bool isError;
+    private bool isImporting;
+
+    protected override async Task OnInitializedAsync() =>
+        recordings = await Http.GetFromJsonAsync<List<Recording>>("api/recordings");
+
+    private Task LoadWords(InputFileChangeEventArgs e) =>
+        ReadFileAsync(e, (bytes, name) => { wordsBytes = bytes; wordsName = name; });
+
+    private Task LoadSpeakers(InputFileChangeEventArgs e) =>
+        ReadFileAsync(e, (bytes, name) => { speakersBytes = bytes; speakersName = name; });
+
+    private async Task LoadTranscript(InputFileChangeEventArgs e)
+    {
+        using var stream = e.File.OpenReadStream(maxAllowedSize: 10 * 1024 * 1024);
+        using var reader = new StreamReader(stream);
+        transcriptText = await reader.ReadToEndAsync();
+        transcriptName = e.File.Name;
+        message = string.Empty;
+        isError = false;
+    }
+
+    /// <summary>Подпись записи в списке: название встречи (если есть) и путь к папке.</summary>
+    private static string FormatRecordingLabel(Recording r) =>
+        $"{(r.MeetingTitle is null ? "" : r.MeetingTitle + " — ")}{r.FilePath} ({r.DurationSeconds.ToString("0")} с)";
+
+    private async Task ReadFileAsync(InputFileChangeEventArgs e, Action<byte[], string> store)
+    {
+        using var stream = e.File.OpenReadStream(maxAllowedSize: 50 * 1024 * 1024);
+        using var memory = new MemoryStream();
+        await stream.CopyToAsync(memory);
+        store(memory.ToArray(), e.File.Name);
+        message = string.Empty;
+        isError = false;
+    }
+
+    private async Task RunImport()
+    {
+        if (isImporting) return; // защита от повторного клика до перерисовки
+        if (selectedRecordingId is null)
+        {
+            Fail("Сначала выберите запись.");
+            return;
+        }
+        if (wordsBytes is null && speakersBytes is null && transcriptText is null)
+        {
+            Fail("Выберите хотя бы один файл.");
+            return;
+        }
+
+        // Blazor перерисовывает страницу только после завершения обработчика,
+        // поэтому busy-состояние показываем явным StateHasChanged до первых await
+        // (BL0012 — ложное срабатывание: анализатор не видит вызов до await)
+#pragma warning disable BL0012
+        isImporting = true;
+        message = "Импортируется…";
+        isError = false;
+        StateHasChanged();
+#pragma warning restore BL0012
+
+        try
+        {
+            var results = new List<string>();
+            if (wordsBytes is not null)
+            {
+                // Файл уходит на API как есть: разбор формата — задача API
+                var response = await PostJsonAsync($"api/import/words/{selectedRecordingId}", wordsBytes);
+                if (response is null) { Fail("Не удалось отправить words.json на сервер."); return; }
+                if (!response.IsSuccessStatusCode)
+                {
+                    Fail(response.StatusCode == System.Net.HttpStatusCode.NotFound
+                        ? "Запись не найдена."
+                        : $"Сервер отклонил words.json ({(int)response.StatusCode}).");
+                    return;
+                }
+                var count = await response.Content.ReadFromJsonAsync<int>();
+                results.Add($"слов: {count}");
+            }
+            if (speakersBytes is not null)
+            {
+                var response = await PostJsonAsync($"api/import/speakers/{selectedRecordingId}", speakersBytes);
+                if (response is null) { Fail("Не удалось отправить speakers.json на сервер."); return; }
+                if (!response.IsSuccessStatusCode)
+                {
+                    Fail(response.StatusCode == System.Net.HttpStatusCode.NotFound
+                        ? "Запись не найдена."
+                        : $"Сервер отклонил speakers.json ({(int)response.StatusCode}).");
+                    return;
+                }
+                var stats = await response.Content.ReadFromJsonAsync<JsonElement>();
+                results.Add($"интервалов: {stats.GetProperty("intervals").GetInt32()}, " +
+                            $"новых спикеров: {stats.GetProperty("newSpeakers").GetInt32()}");
+            }
+
+            if (transcriptText is not null)
+            {
+                // Текст markdown уходит как JSON-строка: разбор таблицы — задача API
+                var response = await Http.PostAsJsonAsync($"api/import/transcript/{selectedRecordingId}", transcriptText);
+                if (!response.IsSuccessStatusCode)
+                {
+                    Fail(response.StatusCode == System.Net.HttpStatusCode.NotFound
+                        ? "Запись не найдена."
+                        : $"Сервер отклонил transcript.md ({(int)response.StatusCode}).");
+                    return;
+                }
+                var count = await response.Content.ReadFromJsonAsync<int>();
+                results.Add($"реплик: {count}");
+            }
+
+            message = "Импортировано — " + string.Join(", ", results) + ".";
+            isError = false;
+            lastImportMeetingId = recordings?.FirstOrDefault(r => r.Id == selectedRecordingId)?.MeetingId;
+        }
+        catch (Exception ex)
+        {
+            Log.LogError(ex, "RunImport: внутренняя ошибка");
+            Fail("Внутренняя ошибка импорта: " + ex.Message);
+        }
+        finally
+        {
+            isImporting = false;
+        }
+    }
+
+    /// <summary>Отправить JSON-байты как есть; null — запрос не выполнен (сеть).</summary>
+    private async Task<HttpResponseMessage?> PostJsonAsync(string url, byte[] bytes)
+    {
+        try
+        {
+            using var content = new ByteArrayContent(bytes);
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            return await Http.PostAsync(url, content);
+        }
+        catch (HttpRequestException)
+        {
+            return null;
+        }
+    }
+
+    private void Fail(string text)
+    {
+        message = text;
+        isError = true;
+    }
+
+    private bool CanImport => selectedRecordingId is not null && (wordsBytes is not null || speakersBytes is not null || transcriptText is not null);
+}
